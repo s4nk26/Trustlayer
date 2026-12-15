@@ -307,7 +307,14 @@ class FaceLivenessDetector:
         self.blink_frame_counter = 0
         self.blink_history = []
         self.blink_durations = []
+        self.blink_start_time = None
         self.nose_positions = []
+        self.displacement_history = []
+        self.tremor_variance = 0.000000
+        self.depth_parallax = 0.00
+        self.micro_movement_score = 0.95
+        self.is_smiling = False
+        self.smile_intensity = 0.0
         self.baseline_mouth_ratio = None
 
     def close(self):

@@ -60,18 +60,42 @@ class HandBiomechanicsDetector:
 
     def detect_finger_extension(self, hand_landmarks):
         """
-        Calculates extension state for all 5 fingers.
+        Calculates extension state for all 5 fingers using scale- and orientation-invariant
+        palm geometry (works at any distance from camera and tilted hand angles).
         """
-        thumb_extended = math.hypot(hand_landmarks[4].x - hand_landmarks[9].x, hand_landmarks[4].y - hand_landmarks[9].y) > 0.10
-        index_extended = hand_landmarks[8].y < hand_landmarks[6].y
-        middle_extended = hand_landmarks[12].y < hand_landmarks[10].y
-        ring_extended = hand_landmarks[16].y < hand_landmarks[14].y
-        pinky_extended = hand_landmarks[20].y < hand_landmarks[18].y
+        wrist = hand_landmarks[0]
+        palm_size = max(
+            1e-4,
+            math.hypot(hand_landmarks[9].x - wrist.x, hand_landmarks[9].y - wrist.y)
+        )
+
+        # Thumb: distance from thumb tip (4) to middle MCP (9) normalized by palm size
+        thumb_dist = math.hypot(
+            hand_landmarks[4].x - hand_landmarks[9].x,
+            hand_landmarks[4].y - hand_landmarks[9].y
+        )
+        thumb_ip_dist = math.hypot(
+            hand_landmarks[4].x - hand_landmarks[2].x,
+            hand_landmarks[4].y - hand_landmarks[2].y
+        )
+        thumb_extended = (thumb_dist > max(0.04, palm_size * 0.65)) and (thumb_ip_dist > palm_size * 0.35)
+
+        def _is_finger_up(tip_idx, pip_idx):
+            tip = hand_landmarks[tip_idx]
+            pip = hand_landmarks[pip_idx]
+            d_tip = math.hypot(tip.x - wrist.x, tip.y - wrist.y)
+            d_pip = math.hypot(pip.x - wrist.x, pip.y - wrist.y)
+            return (d_tip > d_pip * 1.08) or (tip.y < pip.y - palm_size * 0.08)
+
+        index_extended = _is_finger_up(8, 6)
+        middle_extended = _is_finger_up(12, 10)
+        ring_extended = _is_finger_up(16, 14)
+        pinky_extended = _is_finger_up(20, 18)
 
         extended_count = sum([thumb_extended, index_extended, middle_extended, ring_extended, pinky_extended])
-        
+
         pinch_dist = math.hypot(hand_landmarks[4].x - hand_landmarks[8].x, hand_landmarks[4].y - hand_landmarks[8].y)
-        is_pinch = pinch_dist < 0.06
+        is_pinch = pinch_dist < max(0.035, palm_size * 0.42)
 
         is_open_palm = extended_count >= 4
         is_fist = extended_count <= 1 and not is_pinch

@@ -265,11 +265,11 @@ class ChallengeManager:
         # STAGE 1: COMPREHENSIVE BIOMECHANICAL FLUIDITY CALIBRATION
         # Moves head smoothly left & right + shows hand and fingers to camera
         if chal_id == "BIOMECHANICAL_FLUIDITY":
-            if (yaw < -8.0) or (tr < 0.38):
+            if (yaw < -6.5) or (tr < 0.41):
                 self.calib_head_left = True
-            if (yaw > 8.0) or (tr > 0.62):
+            if (yaw > 6.5) or (tr > 0.59):
                 self.calib_head_right = True
-            if hand_detected and (ext_count >= 2):
+            if hand_detected and (ext_count >= 1):
                 self.calib_hand_seen = True
 
             condition_met = (
@@ -398,9 +398,10 @@ class ChallengeManager:
         screen_insp = self.screen_detector.inspect_frame(frame_bgr, face_box)
 
         # 2. Phone Screen 2D FFT Moiré Pattern Peak Detection (Screens produce sharp subpixel grid spikes)
+        # Note: threshold aligned with ScreenArtifactDetector (8.0+) so JPEG blocks don't false-trigger
         moire_peak = screen_insp.get("moire_peak", 0.0)
         has_moire = screen_insp.get("has_moire", False)
-        if has_moire or moire_peak > 5.2:
+        if has_moire or moire_peak > 8.2:
             return {
                 "verdict": "SUSPICIOUS: PHONE SCREEN / MONITOR REPLAY",
                 "is_suspicious": True,
@@ -412,12 +413,12 @@ class ChallengeManager:
 
         # 3. Static Photo Defense: Real humans exhibit eyelid micro-nystagmus and non-zero EAR variance.
         # Photos held in hand have rigid displacement with near-zero intrinsic biological variance.
-        if len(self.ear_history) >= 15:
+        if len(self.ear_history) >= 25:
             ear_std = float(np.std(self.ear_history))
             yaw_std = float(np.std(self.yaw_history))
             pitch_std = float(np.std(self.pitch_history))
 
-            if ear_std < 0.0018 and yaw_std < 0.35 and pitch_std < 0.35:
+            if ear_std < 0.0010 and yaw_std < 0.18 and pitch_std < 0.18:
                 return {
                     "verdict": "SUSPICIOUS: STATIC PHOTO / REPLAY",
                     "is_suspicious": True,
@@ -540,12 +541,17 @@ async def websocket_verify_endpoint(websocket: WebSocket):
     mode = websocket.query_params.get("mode", "live")
     manager = ChallengeManager(mode=mode)
 
-    rppg_detector.reset()
-    kinematic_tracker.reset()
-    biomarker_monitor.reset()
+    # Reset shared landmarker counters & create isolated per-session signal engines
+    face_detector.reset_counters()
+    hand_detector.reset_tracking()
+    session_deepfake = DeepfakeArtifactDetector()
+    session_rppg = rPPGLivenessDetector(buffer_size=90, fps=30.0)
+    session_kinematic = KinematicTremorTracker(fps=30.0)
+    session_biomarker = BiomarkerMonitor(phase=2, fps=30.0)
 
     prev_gray = None
     frozen_frame_count = 0
+    history_saved = False
 
     last_face_data = {}
     last_hand_data = {}
@@ -554,6 +560,26 @@ async def websocket_verify_endpoint(websocket: WebSocket):
     last_kinematic = {}
     last_biomarker = {}
     pending_spoken_text = ""  # Buffer for speech recognition results arriving between frames
+
+    def _persist_session(is_disconnect: bool = False):
+        nonlocal history_saved
+        if history_saved:
+            return None
+        elapsed = time.time() - manager.session_start_time
+        # Skip saving ultra-short empty disconnects (< 2s with 0 passes)
+        if is_disconnect and not manager.is_gateway_cleared and len(manager.completed_challenges) == 0 and elapsed < 2.0:
+            return None
+        summary = manager.calculate_final_summary(last_face_data, last_hand_data, last_df_data, last_rppg_data)
+        summary["mode"] = mode
+        if mode == "live" and manager.is_gateway_cleared:
+            summary["verdict"] = "VERIFIED"
+            summary["confidence_level"] = "HIGH CONFIDENCE (LIVE SHIELD CLEARED)"
+        db_id = database.save_verification(summary)
+        summary["db_record_id"] = db_id
+        summary["status"] = "completed"
+        history_saved = True
+        print(f"[+] {mode.title()} Session Saved to Database: #{summary['session_id']} | Verdict: {summary['verdict']} | Score: {summary['score']}%")
+        return summary
 
     print(f"[+] WebSocket Client Connected ({mode.upper()} mode): Session #{manager.session_id}")
 
@@ -593,9 +619,18 @@ async def websocket_verify_endpoint(websocket: WebSocket):
                 print(f"[-] Client requested clean stop: Session #{manager.session_id}")
                 break
 
-            # Buffer spoken_text from speech recognition (arrives without image)
-            if msg.get("spoken_text"):
+            # Buffer spoken_text only while Stage 3 (SPOKEN_ALPHANUMERIC) is active
+            active_chal_now = (
+                manager.selected_challenges[manager.current_step]
+                if manager.current_step < len(manager.selected_challenges)
+                else None
+            )
+            is_spoken_stage = bool(active_chal_now and active_chal_now.get("type") == "SPOKEN_ALPHANUMERIC")
+
+            if msg.get("spoken_text") and is_spoken_stage:
                 pending_spoken_text = msg["spoken_text"]
+            elif not is_spoken_stage:
+                pending_spoken_text = ""
 
             image_b64 = msg.get("image") or msg.get("frame")
             if not image_b64:
@@ -611,6 +646,9 @@ async def websocket_verify_endpoint(websocket: WebSocket):
                     continue
             except Exception:
                 continue
+
+            # Mirror horizontally to match client self-view (<video style="transform:scaleX(-1)">) and main.py
+            frame = cv2.flip(frame, 1)
 
             # Anti-Freeze Frame Difference Detection
             gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
@@ -628,26 +666,31 @@ async def websocket_verify_endpoint(websocket: WebSocket):
 
             last_face_data = face_detector.process_frame(rgb)
             last_hand_data = hand_detector.process_frame(rgb)
-            last_df_data = deepfake_detector.analyze_face(frame, last_face_data.get("face_box"))
-            last_rppg_data = rppg_detector.update(frame, last_face_data.get("landmarks"))
-            last_biomarker = biomarker_monitor.update(frame, last_face_data.get("landmarks"))
+            last_df_data = session_deepfake.analyze_face(frame, last_face_data.get("face_box"))
+            last_rppg_data = session_rppg.update(frame, last_face_data.get("landmarks"))
+            last_biomarker = session_biomarker.update(frame, last_face_data.get("landmarks"))
 
             # Feed Kinematics Tracker
             if last_face_data.get("detected") and last_face_data.get("landmarks"):
                 nose_lm = last_face_data["landmarks"][1]
-                kinematic_tracker.push_nose(nose_lm.x, nose_lm.y)
+                session_kinematic.push_nose(nose_lm.x, nose_lm.y)
 
             # Extract index fingertip landmark (id: 8) for accurate shape air-drawing
             index_tip = None
             if last_hand_data.get("detected") and last_hand_data.get("landmarks"):
                 lms = last_hand_data["landmarks"]
                 index_tip = {"x": round(float(lms[8].x), 3), "y": round(float(lms[8].y), 3)}
-                kinematic_tracker.push_wrist(lms[8].x, lms[8].y)
+                session_kinematic.push_wrist(lms[8].x, lms[8].y)
 
-            last_kinematic = kinematic_tracker.get_tremor_profile()
+            last_kinematic = session_kinematic.get_tremor_profile()
 
             # Evaluate Telemetry & Rigorous Anti-Spoofing
+            prev_step = manager.current_step
             is_met, is_passed = manager.evaluate_telemetry(last_face_data, last_hand_data, msg, last_kinematic)
+            if manager.current_step != prev_step:
+                pending_spoken_text = ""
+                hand_detector.reset_tracking()
+
             live_health = manager.evaluate_live_liveness_health(
                 frame, last_face_data, last_df_data, last_rppg_data, last_biomarker, is_frozen
             )
@@ -689,7 +732,7 @@ async def websocket_verify_endpoint(websocket: WebSocket):
                         "is_pulse_valid": last_rppg_data.get("is_pulse_valid", False),
                         "depth_parallax": round(float(last_face_data.get("depth_parallax", 0.0)), 2),
                         "tremor_variance": float(last_face_data.get("tremor_variance", 0.0)),
-                        "micro_jitter_std": round(float(last_biomarker.get("jitter", {}).get("std", 0.015)), 6),
+                        "micro_jitter_std": round(float(last_biomarker.get("jitter", {}).get("jitter_std", 0.0014)), 6),
                         "tremor_freq_hz": last_kinematic.get("nose", {}).get("tremor_freq_hz", 8.4),
                         "asymmetry_index": last_kinematic.get("asymmetry", {}).get("nose_asymmetry_index", 0.78),
                         "is_asymmetric_human": last_kinematic.get("asymmetry", {}).get("is_asymmetric_human", True),
@@ -708,20 +751,12 @@ async def websocket_verify_endpoint(websocket: WebSocket):
                 await websocket.send_json(resp_payload)
 
         # Always compute and persist session audit record to database
-        summary = manager.calculate_final_summary(last_face_data, last_hand_data, last_df_data, last_rppg_data)
-        summary["mode"] = mode
-        if mode == "live" and manager.is_gateway_cleared:
-            summary["verdict"] = "VERIFIED"
-            summary["confidence_level"] = "HIGH CONFIDENCE (LIVE SHIELD CLEARED)"
-        db_id = database.save_verification(summary)
-        summary["db_record_id"] = db_id
-        summary["status"] = "completed"
-        print(f"[+] {mode.title()} Session Saved to Database: #{summary['session_id']} | Verdict: {summary['verdict']} | Score: {summary['score']}%")
+        summary = _persist_session(is_disconnect=False)
 
-        if mode == "standard":
+        if summary and mode == "standard":
             await websocket.send_json(summary)
             await websocket.close()
-        elif mode == "live":
+        elif summary and mode == "live":
             try:
                 summary["status"] = "live_stopped"
                 await websocket.send_json(summary)
@@ -730,8 +765,10 @@ async def websocket_verify_endpoint(websocket: WebSocket):
 
     except WebSocketDisconnect:
         print(f"[-] Client disconnected: Session #{manager.session_id}")
+        _persist_session(is_disconnect=True)
     except Exception as e:
         print(f"[-] WebSocket Error: {e}")
+        _persist_session(is_disconnect=True)
         try:
             await websocket.close()
         except Exception:
@@ -1061,16 +1098,27 @@ def get_web_client():
         .task-timer-fill { height:100%; width:100%; background:#38bdf8; transition:width 0.1s linear; }
 
         .code-badges-container {
-            display:none; margin:5px auto; padding:5px; background:#141418; border:1px solid #38bdf840; border-radius:8px; max-width:540px;
+            display:none; margin:4px auto; padding:4px 8px; background:#141418; border:1px solid #38bdf840; border-radius:8px; max-width:560px;
         }
-        .code-badges-label { font-size:9px; text-transform:uppercase; color:#38bdf8; font-weight:800; margin-bottom:3px; }
-        .code-tiles-row { display:flex; justify-content:center; gap:6px; flex-wrap:wrap; }
+        .code-badges-label { font-size:9px; text-transform:uppercase; color:#38bdf8; font-weight:800; margin-bottom:3px; display:flex; align-items:center; justify-content:center; gap:8px; }
+        .code-tiles-row { display:flex; justify-content:center; gap:5px; flex-wrap:wrap; }
         .code-tile {
-            width:32px; height:38px; background:#27272a; border:2px solid #38bdf8; border-radius:6px;
-            font-size:17px; font-weight:900; color:#fff; display:flex; align-items:center; justify-content:center;
+            width:28px; height:32px; background:#27272a; border:2px solid #38bdf8; border-radius:6px;
+            font-size:15px; font-weight:900; color:#fff; display:flex; align-items:center; justify-content:center;
             font-family:monospace; box-shadow:0 0 10px rgba(56, 189, 248, 0.25);
         }
-        .voice-caption { font-size:10.5px; color:#10b981; font-weight:700; margin-top:3px; }
+        .voice-caption { font-size:10px; color:#10b981; font-weight:700; margin-top:3px; }
+        .mic-retry-btn {
+            background:#27272a; color:#38bdf8; border:1px solid #38bdf850; border-radius:5px;
+            padding:1px 7px; font-size:9px; font-weight:800; cursor:pointer;
+        }
+        .mic-retry-btn:hover { background:#38bdf820; }
+
+        @media (max-width: 1024px) {
+            body { height:auto; max-height:none; overflow-y:auto; }
+            .main-panoramic-grid { grid-template-columns: 1fr; overflow:visible; }
+            .camera-viewport-box { min-height: 300px; }
+        }
 
         .shape-progress-badge {
             display:none; margin:5px auto; padding:3px 10px; background:#141418; border:1px solid #fbbf24;
@@ -1277,10 +1325,10 @@ def get_web_client():
         <!-- 2. CENTER: CAMERA & TASKS DIRECTLY BELOW IT -->
         <div class="center-panel">
             <div class="camera-viewport-box">
-                <div class="camera-wrapper">
+                <div class="camera-wrapper" id="cameraWrapper">
                     <video id="webcam" autoplay playsinline muted></video>
                     <canvas class="hud-overlay" id="hudOverlay" width="800" height="600"></canvas>
-                    <canvas class="hidden-canvas" id="captureCanvas" width="640" height="480"></canvas>
+                    <canvas class="hidden-canvas" id="captureCanvas" width="480" height="360"></canvas>
 
                     <!-- Live Status Pill -->
                     <div class="camera-status-pill" id="cameraStatusPill">
@@ -1304,7 +1352,10 @@ def get_web_client():
 
                 <!-- SPOKEN CODE TILES CONTAINER (7-8 CHARACTERS) -->
                 <div class="code-badges-container" id="codeBadgesBox">
-                    <div class="code-badges-label">Read the 7-8 Character Verification Code Aloud:</div>
+                    <div class="code-badges-label">
+                        <span>Read the 7-8 Character Verification Code Aloud:</span>
+                        <button type="button" class="mic-retry-btn" onclick="restartMicRecognition()">🎙️ Restart Mic</button>
+                    </div>
                     <div class="code-tiles-row" id="codeTilesRow"></div>
                     <div class="voice-caption" id="voiceCaption">🎙️ Microphone listening for spoken digits...</div>
                 </div>
@@ -1378,9 +1429,10 @@ def get_web_client():
             <button class="modal-close-btn" onclick="closeAuditModal()">&times;</button>
             <div style="font-size:11px; text-transform:uppercase; letter-spacing:2px; color:#38bdf8; font-weight:700;">SYSTEM 1 // BIOMETRIC AUDIT REPORT</div>
             <h2 id="modalSessionHeader" style="font-size:22px; font-weight:900; margin:6px 0 16px 0; color:#fff;">SESSION CERTIFICATE</h2>
-            <div id="modalVerdictBanner" style="padding:16px; border-radius:10px; border:2px solid #10b981; background:#10b98115; margin-bottom:16px;">
+            <div id="modalVerdictBanner" style="padding:16px; border-radius:10px; border:2px solid #10b981; background:#10b98115; margin-bottom:12px;">
                 <div id="modalVerdictTitle" style="font-size:18px; font-weight:900; color:#10b981;">✔ VERIFIED GENUINE HUMAN</div>
                 <div id="modalScoreValue" style="font-size:28px; font-weight:900; color:#fff; font-family:monospace; margin-top:4px;">96%</div>
+                <div id="modalDetailsSummary" style="font-size:12px; color:#d4d4d8; margin-top:8px; font-family:monospace;"></div>
             </div>
             <div class="modal-actions-row">
                 <button class="btn" onclick="closeAuditModal()" style="flex:1;">OK / COMPLETE</button>
@@ -1398,19 +1450,25 @@ def get_web_client():
 
         let ws = null;
         let video = document.getElementById('webcam');
+        let cameraWrapper = document.getElementById('cameraWrapper');
         let canvas = document.getElementById('captureCanvas');
         let ctx = canvas.getContext('2d');
         let hudCanvas = document.getElementById('hudOverlay');
         let hudCtx = hudCanvas.getContext('2d');
-        let intervalId = null;
+        let frameLoopTimer = null;
+        let awaitingAck = false;
+        let lastFrameSentAt = 0;
+        let cameraReady = false;
 
         // REAL Shape Tracing Engine
         let currentWaypoints = [];
         let shapeType = 'star';
         let visitedWaypoints = new Set();
         let targetWaypointIdx = 0;
+        let activeChallengeId = '';
         let activeSpokenCode = '';
         let recognition = null;
+        let speechAccumulated = '';
         let lastIndexTip = null;
         let activeTimeoutSec = 14.0;
 
@@ -1541,6 +1599,11 @@ def get_web_client():
 
         async function initCamera() {
             try {
+                if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+                    document.getElementById('pillText').innerText = 'CAMERA ERROR: HTTPS REQUIRED';
+                    document.getElementById('taskInstruction').innerText = 'Camera access requires HTTPS or localhost.';
+                    return;
+                }
                 const stream = await navigator.mediaDevices.getUserMedia({
                     video: {
                         facingMode: "user",
@@ -1549,21 +1612,46 @@ def get_web_client():
                     }
                 });
                 video.srcObject = stream;
+                video.onloadedmetadata = () => {
+                    video.play().catch(() => {});
+                    cameraReady = true;
+                    syncCameraLayout();
+                };
             } catch(e) {
                 try {
                     const fallbackStream = await navigator.mediaDevices.getUserMedia({ video: true });
                     video.srcObject = fallbackStream;
+                    video.onloadedmetadata = () => {
+                        video.play().catch(() => {});
+                        cameraReady = true;
+                        syncCameraLayout();
+                    };
                 } catch(err) {
-                    alert("Please grant camera permissions to activate TrustLayer verification.");
+                    cameraReady = false;
+                    document.getElementById('pillDot').className = 'pill-dot suspicious';
+                    document.getElementById('pillText').className = 'pill-text suspicious';
+                    document.getElementById('pillText').innerText = 'CAMERA BLOCKED / NOT FOUND';
+                    document.getElementById('taskInstruction').innerText = 'Please allow camera permission in your browser and reload.';
                 }
             }
         }
         initCamera();
 
+        function restartMicRecognition() {
+            if (!recognition) return;
+            speechAccumulated = '';
+            try { recognition.abort(); } catch(e) {}
+            setTimeout(() => {
+                if (isRunning) {
+                    try { recognition.start(); } catch(e) {}
+                }
+            }, 250);
+        }
+
         function initSpeechRecognition() {
             const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
             if (!SpeechRec) {
-                document.getElementById('voiceCaption').innerText = "Speech API not available in this browser.";
+                document.getElementById('voiceCaption').innerText = "Speech API unavailable — please use Chrome or Edge for Voice Stage 3.";
                 return;
             }
             recognition = new SpeechRec();
@@ -1572,21 +1660,63 @@ def get_web_client():
             recognition.lang = 'en-US';
 
             recognition.onresult = (event) => {
-                let transcript = '';
-                for (let i = event.resultIndex; i < event.results.length; ++i) {
-                    transcript += event.results[i][0].transcript;
+                if (!activeSpokenCode) return;
+                let fullSessionText = '';
+                for (let i = 0; i < event.results.length; ++i) {
+                    fullSessionText += ' ' + event.results[i][0].transcript;
                 }
-                document.getElementById('voiceCaption').innerText = `🎙️ Heard: "${transcript.toUpperCase()}"`;
-                if (ws && ws.readyState === WebSocket.OPEN) {
-                    ws.send(JSON.stringify({ spoken_text: transcript }));
+                const combined = (speechAccumulated + ' ' + fullSessionText).trim();
+                document.getElementById('voiceCaption').innerText = `🎙️ Heard: "${combined.toUpperCase()}"`;
+                if (ws && ws.readyState === WebSocket.OPEN && combined) {
+                    ws.send(JSON.stringify({ spoken_text: combined }));
                 }
             };
-            recognition.onerror = () => {};
+            recognition.onerror = (ev) => {
+                if (ev && (ev.error === 'not-allowed' || ev.error === 'service-not-allowed')) {
+                    document.getElementById('voiceCaption').innerText = "⚠️ Microphone permission denied! Allow mic access in browser bar & click Restart Mic.";
+                }
+            };
+            recognition.onend = () => {
+                // Keep previous accumulated speech across Chrome silence restarts during Stage 3
+                if (activeSpokenCode) {
+                    const cap = document.getElementById('voiceCaption').innerText;
+                    const match = cap.match(/Heard: "(.*)"/);
+                    if (match && match[1]) {
+                        speechAccumulated = match[1];
+                    }
+                }
+                if (isRunning && !isGatewayPassed) {
+                    setTimeout(() => {
+                        if (isRunning && !isGatewayPassed) {
+                            try { recognition.start(); } catch(e) {}
+                        }
+                    }, 300);
+                }
+            };
         }
         initSpeechRecognition();
 
+        // Compute exact rendered video rectangle inside cameraWrapper (accounts for object-fit: contain letterboxing)
+        function getVideoDrawRect() {
+            const cw = cameraWrapper ? cameraWrapper.clientWidth : 800;
+            const ch = cameraWrapper ? cameraWrapper.clientHeight : 600;
+            if (cw > 0 && ch > 0 && (hudCanvas.width !== cw || hudCanvas.height !== ch)) {
+                hudCanvas.width = cw;
+                hudCanvas.height = ch;
+            }
+            const vw = video.videoWidth || 640;
+            const vh = video.videoHeight || 480;
+            const scale = Math.min(hudCanvas.width / vw, hudCanvas.height / vh);
+            const drawW = vw * scale;
+            const drawH = vh * scale;
+            const offX = (hudCanvas.width - drawW) / 2;
+            const offY = (hudCanvas.height - drawH) / 2;
+            return { offX, offY, drawW, drawH };
+        }
+
         // REAL Shape Rendering and Waypoint Distance Evaluation
         function updateAndRenderShapeOverlay() {
+            const rect = getVideoDrawRect();
             hudCtx.clearRect(0, 0, hudCanvas.width, hudCanvas.height);
 
             if (!currentWaypoints || currentWaypoints.length < 5) return;
@@ -1594,19 +1724,19 @@ def get_web_client():
             let isFingerActive = false;
             let canvasFx = 0, canvasFy = 0;
 
-            // Check distance from user's index finger tip (mirrored horizontally to match video)
+            // Server already flips incoming frame horizontally, so lastIndexTip matches mirrored <video> directly
             if (lastIndexTip) {
-                const fx = (1.0 - lastIndexTip.x);
+                const fx = lastIndexTip.x;
                 const fy = lastIndexTip.y;
-                canvasFx = fx * hudCanvas.width;
-                canvasFy = fy * hudCanvas.height;
+                canvasFx = rect.offX + fx * rect.drawW;
+                canvasFy = rect.offY + fy * rect.drawH;
                 isFingerActive = true;
 
-                // Generous tolerance radius (0.13) so natural finger pointing comfortably marks waypoints
+                // Generous tolerance radius (0.14) so natural finger pointing comfortably marks waypoints
                 for (let i = 0; i < currentWaypoints.length; i++) {
                     const wp = currentWaypoints[i];
                     const dist = Math.hypot(wp.x - fx, wp.y - fy);
-                    if (dist < 0.13) {
+                    if (dist < 0.14) {
                         visitedWaypoints.add(i);
                     }
                 }
@@ -1615,7 +1745,6 @@ def get_web_client():
             // Draw prominent glowing fingertip reticle & position cursor
             if (isFingerActive) {
                 hudCtx.save();
-                // Outer pulsing target reticle
                 hudCtx.beginPath();
                 hudCtx.arc(canvasFx, canvasFy, 18, 0, 2 * Math.PI);
                 hudCtx.strokeStyle = '#10b981';
@@ -1624,7 +1753,6 @@ def get_web_client():
                 hudCtx.shadowBlur = 12;
                 hudCtx.stroke();
 
-                // Crosshair markers
                 hudCtx.beginPath();
                 hudCtx.moveTo(canvasFx - 24, canvasFy); hudCtx.lineTo(canvasFx - 12, canvasFy);
                 hudCtx.moveTo(canvasFx + 12, canvasFy); hudCtx.lineTo(canvasFx + 24, canvasFy);
@@ -1634,27 +1762,24 @@ def get_web_client():
                 hudCtx.lineWidth = 2;
                 hudCtx.stroke();
 
-                // Bright center point
                 hudCtx.beginPath();
                 hudCtx.arc(canvasFx, canvasFy, 6, 0, 2 * Math.PI);
                 hudCtx.fillStyle = '#10b981';
                 hudCtx.fill();
 
-                // Fingertip badge label
                 hudCtx.font = 'bold 11px sans-serif';
                 hudCtx.fillStyle = '#10b981';
                 hudCtx.shadowBlur = 6;
                 hudCtx.fillText('👆 FINGERTIP', canvasFx + 16, canvasFy - 10);
                 hudCtx.restore();
             } else {
-                // Guidance tooltip when finger isn't detected yet
                 hudCtx.save();
                 hudCtx.font = 'bold 13px sans-serif';
                 hudCtx.fillStyle = '#fbbf24';
                 hudCtx.shadowColor = '#fbbf24';
                 hudCtx.shadowBlur = 10;
                 hudCtx.textAlign = 'center';
-                hudCtx.fillText('👉 Raise hand with index finger pointed to trace the shape', hudCanvas.width / 2, 40);
+                hudCtx.fillText('👉 Raise hand with index finger pointed to trace the shape', rect.offX + rect.drawW / 2, rect.offY + 36);
                 hudCtx.restore();
             }
 
@@ -1672,10 +1797,10 @@ def get_web_client():
 
             for (let i = 0; i < currentWaypoints.length; i++) {
                 const nextIdx = (i + 1) % currentWaypoints.length;
-                const wx1 = currentWaypoints[i].x * hudCanvas.width;
-                const wy1 = currentWaypoints[i].y * hudCanvas.height;
-                const wx2 = currentWaypoints[nextIdx].x * hudCanvas.width;
-                const wy2 = currentWaypoints[nextIdx].y * hudCanvas.height;
+                const wx1 = rect.offX + currentWaypoints[i].x * rect.drawW;
+                const wy1 = rect.offY + currentWaypoints[i].y * rect.drawH;
+                const wx2 = rect.offX + currentWaypoints[nextIdx].x * rect.drawW;
+                const wy2 = rect.offY + currentWaypoints[nextIdx].y * rect.drawH;
 
                 hudCtx.beginPath();
                 hudCtx.moveTo(wx1, wy1);
@@ -1696,8 +1821,8 @@ def get_web_client():
             // Draw animated traveling target dot
             targetWaypointIdx = (targetWaypointIdx + 1) % currentWaypoints.length;
             const targetPt = currentWaypoints[targetWaypointIdx];
-            const tx = targetPt.x * hudCanvas.width;
-            const ty = targetPt.y * hudCanvas.height;
+            const tx = rect.offX + targetPt.x * rect.drawW;
+            const ty = rect.offY + targetPt.y * rect.drawH;
 
             hudCtx.beginPath();
             hudCtx.arc(tx, ty, 9, 0, 2 * Math.PI);
@@ -1717,27 +1842,49 @@ def get_web_client():
             }
         }
 
+        function scheduleNextFrame(delayMs = 110) {
+            if (!isRunning) return;
+            clearTimeout(frameLoopTimer);
+            frameLoopTimer = setTimeout(captureAndSend, delayMs);
+        }
+
         function startVerificationSession() {
+            if (!cameraReady || video.readyState < 2 || video.videoWidth === 0) {
+                document.getElementById('pillDot').className = 'pill-dot suspicious';
+                document.getElementById('pillText').className = 'pill-text suspicious';
+                document.getElementById('pillText').innerText = 'WAITING FOR CAMERA...';
+                initCamera();
+                return;
+            }
+
             isRunning = true;
             isGatewayPassed = false;
+            awaitingAck = false;
             lastSpokenPrompt = "";
+            activeChallengeId = "";
+            activeSpokenCode = "";
+            speechAccumulated = "";
+            lastIndexTip = null;
             visitedWaypoints.clear();
 
             const btn = document.getElementById('actionBtn');
             btn.className = 'btn btn-stop';
             btn.innerText = 'VERIFICATION IN PROGRESS (CLICK TO STOP)';
 
+            if (recognition) {
+                try { recognition.start(); } catch(e) {}
+            }
+
             const wsProtocol = window.location.protocol === "https:" ? "wss:" : "ws:";
             ws = new WebSocket(`${wsProtocol}//${window.location.host}/ws/verify?mode=${currentMode}`);
 
             ws.onopen = () => {
-                intervalId = setInterval(captureAndSend, 120);
-                if (recognition) {
-                    try { recognition.start(); } catch(e) {}
-                }
+                document.getElementById('pillText').innerText = 'CONNECTED: STARTING SENSORS...';
+                scheduleNextFrame(50);
             };
 
             ws.onmessage = (event) => {
+                awaitingAck = false;
                 const msg = JSON.parse(event.data);
 
                 // Handle System 1 Audit Complete
@@ -1747,9 +1894,18 @@ def get_web_client():
                     return;
                 }
 
+                // Detect challenge transition to cleanly reset speech & shape buffers
+                if (msg.challenge_id && msg.challenge_id !== activeChallengeId) {
+                    activeChallengeId = msg.challenge_id;
+                    visitedWaypoints.clear();
+                    speechAccumulated = '';
+                    document.getElementById('voiceCaption').innerText = '🎙️ Microphone listening for spoken digits...';
+                }
+
                 // In Live Mode: If gateway cleared -> ALL TASKS STOP!
                 if (currentMode === 'live' && msg.is_gateway_cleared) {
                     isGatewayPassed = true;
+                    activeSpokenCode = '';
                     document.getElementById('taskBox').style.display = 'none';
                     document.getElementById('passiveShieldBanner').style.display = 'block';
                     currentWaypoints = [];
@@ -1774,11 +1930,16 @@ def get_web_client():
 
                 // Setup Spoken Code (7-8 characters)
                 if (msg.spoken_code && !isGatewayPassed) {
+                    const enteringSpoken = (activeSpokenCode !== msg.spoken_code);
                     activeSpokenCode = msg.spoken_code;
                     document.getElementById('codeBadgesBox').style.display = 'block';
                     const row = document.getElementById('codeTilesRow');
                     row.innerHTML = activeSpokenCode.split('').map(c => `<div class="code-tile">${c}</div>`).join('');
+                    if (enteringSpoken && recognition) {
+                        restartMicRecognition();
+                    }
                 } else {
+                    activeSpokenCode = '';
                     document.getElementById('codeBadgesBox').style.display = 'none';
                 }
 
@@ -1794,9 +1955,11 @@ def get_web_client():
                     }
                 }
 
-                // Extract index fingertip landmark
+                // Extract index fingertip landmark (explicitly clear when hand is absent)
                 if (msg.telemetry && msg.telemetry.index_tip) {
                     lastIndexTip = msg.telemetry.index_tip;
+                } else if (msg.telemetry) {
+                    lastIndexTip = null;
                 }
 
                 // Live Status Pill on Camera
@@ -1866,6 +2029,13 @@ def get_web_client():
                 }
 
                 updateAndRenderShapeOverlay();
+                if (isRunning) scheduleNextFrame(90);
+            };
+
+            ws.onerror = () => {
+                document.getElementById('pillDot').className = 'pill-dot suspicious';
+                document.getElementById('pillText').className = 'pill-text suspicious';
+                document.getElementById('pillText').innerText = 'WEBSOCKET CONNECTION ERROR';
             };
 
             ws.onclose = () => {
@@ -1875,7 +2045,9 @@ def get_web_client():
 
         function stopVerificationSession() {
             isRunning = false;
-            clearInterval(intervalId);
+            awaitingAck = false;
+            activeSpokenCode = '';
+            clearTimeout(frameLoopTimer);
             if ('speechSynthesis' in window) window.speechSynthesis.cancel();
             if (recognition) {
                 try { recognition.stop(); } catch(e) {}
@@ -1892,23 +2064,43 @@ def get_web_client():
             resetUiDisplay();
         }
 
-        // Send REAL calculated path_conformance
+        // Send frame only when video is ready and previous frame has been acknowledged (prevents remote WebSocket queue lag!)
         function captureAndSend() {
-            if (ws && ws.readyState === WebSocket.OPEN) {
-                if (video.videoWidth > 0 && (canvas.width === 0 || canvas.height === 0)) {
-                    syncCameraLayout();
-                }
-                ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-                const base64Img = canvas.toDataURL('image/jpeg', 0.65);
+            if (!isRunning || !ws || ws.readyState !== WebSocket.OPEN) return;
 
-                const realConformance = currentWaypoints.length > 0 ? 
-                    (visitedWaypoints.size / currentWaypoints.length) : 0.0;
-
-                ws.send(JSON.stringify({
-                    image: base64Img,
-                    path_conformance: realConformance
-                }));
+            const now = Date.now();
+            if (awaitingAck && (now - lastFrameSentAt) < 2500) {
+                scheduleNextFrame(100);
+                return;
             }
+
+            if (video.readyState < 2 || video.videoWidth === 0 || video.videoHeight === 0) {
+                scheduleNextFrame(150);
+                return;
+            }
+
+            const targetW = 480;
+            const targetH = Math.max(240, Math.round((video.videoHeight / video.videoWidth) * targetW));
+            if (canvas.width !== targetW || canvas.height !== targetH) {
+                canvas.width = targetW;
+                canvas.height = targetH;
+            }
+
+            ctx.drawImage(video, 0, 0, targetW, targetH);
+            const base64Img = canvas.toDataURL('image/jpeg', 0.58);
+
+            const realConformance = currentWaypoints.length > 0 ? 
+                (visitedWaypoints.size / currentWaypoints.length) : 0.0;
+
+            awaitingAck = true;
+            lastFrameSentAt = now;
+            ws.send(JSON.stringify({
+                image: base64Img,
+                path_conformance: realConformance
+            }));
+
+            // Safety fallback timer in case server skips a frame response
+            scheduleNextFrame(2500);
         }
 
         function showAuditResultModal(data) {
@@ -1919,6 +2111,11 @@ def get_web_client():
             document.getElementById('modalVerdictTitle').style.color = isV ? '#10b981' : '#ef4444';
             document.getElementById('modalVerdictBanner').style.borderColor = isV ? '#10b981' : '#ef4444';
             document.getElementById('modalVerdictBanner').style.background = isV ? '#10b98115' : '#ef444415';
+            const bpmTxt = data.heart_rate_bpm ? `${Math.round(data.heart_rate_bpm)} BPM` : '--';
+            const sumEl = document.getElementById('modalDetailsSummary');
+            if (sumEl) {
+                sumEl.innerText = `Challenges Passed: ${data.challenges_completed}/${data.total_challenges} | rPPG Pulse: ${bpmTxt} | Time: ${data.duration_sec}s`;
+            }
             document.getElementById('finalAuditModal').classList.add('open');
         }
 
@@ -2213,10 +2410,10 @@ def get_web_client_vertical():
     <div class="center-container">
         <!-- 1. PROMINENT LARGE CAMERA VIEWPORT -->
         <div class="camera-viewport-box">
-            <div class="camera-wrapper">
+            <div class="camera-wrapper" id="cameraWrapper">
                 <video id="webcam" autoplay playsinline muted></video>
                 <canvas class="hud-overlay" id="hudOverlay" width="800" height="600"></canvas>
-                <canvas class="hidden-canvas" id="captureCanvas" width="640" height="480"></canvas>
+                <canvas class="hidden-canvas" id="captureCanvas" width="480" height="360"></canvas>
 
                 <!-- Live Status Pill -->
                 <div class="camera-status-pill" id="cameraStatusPill">
@@ -2365,9 +2562,10 @@ def get_web_client_vertical():
             <button class="modal-close-btn" onclick="closeAuditModal()">&times;</button>
             <div style="font-size:11px; text-transform:uppercase; letter-spacing:2px; color:#38bdf8; font-weight:700;">SYSTEM 1 // BIOMETRIC AUDIT REPORT</div>
             <h2 id="modalSessionHeader" style="font-size:22px; font-weight:900; margin:6px 0 16px 0; color:#fff;">SESSION CERTIFICATE</h2>
-            <div id="modalVerdictBanner" style="padding:16px; border-radius:10px; border:2px solid #10b981; background:#10b98115; margin-bottom:16px;">
+            <div id="modalVerdictBanner" style="padding:16px; border-radius:10px; border:2px solid #10b981; background:#10b98115; margin-bottom:12px;">
                 <div id="modalVerdictTitle" style="font-size:18px; font-weight:900; color:#10b981;">✔ VERIFIED GENUINE HUMAN</div>
                 <div id="modalScoreValue" style="font-size:28px; font-weight:900; color:#fff; font-family:monospace; margin-top:4px;">96%</div>
+                <div id="modalDetailsSummary" style="font-size:12px; color:#d4d4d8; margin-top:8px; font-family:monospace;"></div>
             </div>
             <div class="modal-actions-row">
                 <button class="btn" onclick="closeAuditModal()" style="flex:1;">OK / COMPLETE</button>
@@ -2385,19 +2583,25 @@ def get_web_client_vertical():
 
         let ws = null;
         let video = document.getElementById('webcam');
+        let cameraWrapper = document.getElementById('cameraWrapper');
         let canvas = document.getElementById('captureCanvas');
         let ctx = canvas.getContext('2d');
         let hudCanvas = document.getElementById('hudOverlay');
         let hudCtx = hudCanvas.getContext('2d');
-        let intervalId = null;
+        let frameLoopTimer = null;
+        let awaitingAck = false;
+        let lastFrameSentAt = 0;
+        let cameraReady = false;
 
         // REAL Shape Tracing Engine
         let currentWaypoints = [];
         let shapeType = 'star';
         let visitedWaypoints = new Set();
         let targetWaypointIdx = 0;
+        let activeChallengeId = '';
         let activeSpokenCode = '';
         let recognition = null;
+        let speechAccumulated = '';
         let lastIndexTip = null;
         let activeTimeoutSec = 14.0;
 
@@ -2528,6 +2732,11 @@ def get_web_client_vertical():
 
         async function initCamera() {
             try {
+                if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+                    document.getElementById('pillText').innerText = 'CAMERA ERROR: HTTPS REQUIRED';
+                    document.getElementById('taskInstruction').innerText = 'Camera access requires HTTPS or localhost.';
+                    return;
+                }
                 const stream = await navigator.mediaDevices.getUserMedia({
                     video: {
                         facingMode: "user",
@@ -2536,16 +2745,41 @@ def get_web_client_vertical():
                     }
                 });
                 video.srcObject = stream;
+                video.onloadedmetadata = () => {
+                    video.play().catch(() => {});
+                    cameraReady = true;
+                    syncCameraLayout();
+                };
             } catch(e) {
                 try {
                     const fallbackStream = await navigator.mediaDevices.getUserMedia({ video: true });
                     video.srcObject = fallbackStream;
+                    video.onloadedmetadata = () => {
+                        video.play().catch(() => {});
+                        cameraReady = true;
+                        syncCameraLayout();
+                    };
                 } catch(err) {
-                    alert("Please grant camera permissions to activate TrustLayer verification.");
+                    cameraReady = false;
+                    document.getElementById('pillDot').className = 'pill-dot suspicious';
+                    document.getElementById('pillText').className = 'pill-text suspicious';
+                    document.getElementById('pillText').innerText = 'CAMERA BLOCKED / NOT FOUND';
+                    document.getElementById('taskInstruction').innerText = 'Please allow camera permission in your browser and reload.';
                 }
             }
         }
         initCamera();
+
+        function restartMicRecognition() {
+            if (!recognition) return;
+            speechAccumulated = '';
+            try { recognition.abort(); } catch(e) {}
+            setTimeout(() => {
+                if (isRunning) {
+                    try { recognition.start(); } catch(e) {}
+                }
+            }, 250);
+        }
 
         function initSpeechRecognition() {
             const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
@@ -2559,21 +2793,53 @@ def get_web_client_vertical():
             recognition.lang = 'en-US';
 
             recognition.onresult = (event) => {
-                let transcript = '';
-                for (let i = event.resultIndex; i < event.results.length; ++i) {
-                    transcript += event.results[i][0].transcript;
+                if (!activeSpokenCode) return;
+                let fullSessionText = '';
+                for (let i = 0; i < event.results.length; ++i) {
+                    fullSessionText += ' ' + event.results[i][0].transcript;
                 }
-                document.getElementById('voiceCaption').innerText = `🎙️ Heard: "${transcript.toUpperCase()}"`;
-                if (ws && ws.readyState === WebSocket.OPEN) {
-                    ws.send(JSON.stringify({ spoken_text: transcript }));
+                const combined = (speechAccumulated + ' ' + fullSessionText).trim();
+                document.getElementById('voiceCaption').innerText = `🎙️ Heard: "${combined.toUpperCase()}"`;
+                if (ws && ws.readyState === WebSocket.OPEN && combined) {
+                    ws.send(JSON.stringify({ spoken_text: combined }));
                 }
             };
             recognition.onerror = () => {};
+            recognition.onend = () => {
+                if (activeSpokenCode) {
+                    const cap = document.getElementById('voiceCaption').innerText;
+                    const match = cap.match(/Heard: "(.*)"/);
+                    if (match && match[1]) speechAccumulated = match[1];
+                }
+                if (isRunning && !isGatewayPassed) {
+                    setTimeout(() => {
+                        if (isRunning && !isGatewayPassed) {
+                            try { recognition.start(); } catch(e) {}
+                        }
+                    }, 300);
+                }
+            };
         }
         initSpeechRecognition();
 
+        function getVideoDrawRect() {
+            const cw = cameraWrapper ? cameraWrapper.clientWidth : 800;
+            const ch = cameraWrapper ? cameraWrapper.clientHeight : 600;
+            if (cw > 0 && ch > 0 && (hudCanvas.width !== cw || hudCanvas.height !== ch)) {
+                hudCanvas.width = cw;
+                hudCanvas.height = ch;
+            }
+            const vw = video.videoWidth || 640;
+            const vh = video.videoHeight || 480;
+            const scale = Math.min(hudCanvas.width / vw, hudCanvas.height / vh);
+            const drawW = vw * scale;
+            const drawH = vh * scale;
+            return { offX: (hudCanvas.width - drawW) / 2, offY: (hudCanvas.height - drawH) / 2, drawW, drawH };
+        }
+
         // REAL Shape Rendering and Waypoint Distance Evaluation
         function updateAndRenderShapeOverlay() {
+            const rect = getVideoDrawRect();
             hudCtx.clearRect(0, 0, hudCanvas.width, hudCanvas.height);
 
             if (!currentWaypoints || currentWaypoints.length < 5) return;
@@ -2581,28 +2847,24 @@ def get_web_client_vertical():
             let isFingerActive = false;
             let canvasFx = 0, canvasFy = 0;
 
-            // Check distance from user's index finger tip (mirrored horizontally to match video)
             if (lastIndexTip) {
-                const fx = (1.0 - lastIndexTip.x); // Mirrored video feed coordinate
+                const fx = lastIndexTip.x;
                 const fy = lastIndexTip.y;
-                canvasFx = fx * hudCanvas.width;
-                canvasFy = fy * hudCanvas.height;
+                canvasFx = rect.offX + fx * rect.drawW;
+                canvasFy = rect.offY + fy * rect.drawH;
                 isFingerActive = true;
 
-                // Generous tolerance radius (0.13) so natural finger pointing comfortably marks waypoints
                 for (let i = 0; i < currentWaypoints.length; i++) {
                     const wp = currentWaypoints[i];
                     const dist = Math.hypot(wp.x - fx, wp.y - fy);
-                    if (dist < 0.13) {
+                    if (dist < 0.14) {
                         visitedWaypoints.add(i);
                     }
                 }
             }
 
-            // Draw prominent glowing fingertip reticle & position cursor
             if (isFingerActive) {
                 hudCtx.save();
-                // Outer pulsing target reticle
                 hudCtx.beginPath();
                 hudCtx.arc(canvasFx, canvasFy, 18, 0, 2 * Math.PI);
                 hudCtx.strokeStyle = '#10b981';
@@ -2611,7 +2873,6 @@ def get_web_client_vertical():
                 hudCtx.shadowBlur = 12;
                 hudCtx.stroke();
 
-                // Crosshair markers
                 hudCtx.beginPath();
                 hudCtx.moveTo(canvasFx - 24, canvasFy); hudCtx.lineTo(canvasFx - 12, canvasFy);
                 hudCtx.moveTo(canvasFx + 12, canvasFy); hudCtx.lineTo(canvasFx + 24, canvasFy);
@@ -2621,31 +2882,27 @@ def get_web_client_vertical():
                 hudCtx.lineWidth = 2;
                 hudCtx.stroke();
 
-                // Bright center point
                 hudCtx.beginPath();
                 hudCtx.arc(canvasFx, canvasFy, 6, 0, 2 * Math.PI);
                 hudCtx.fillStyle = '#10b981';
                 hudCtx.fill();
 
-                // Fingertip badge label
                 hudCtx.font = 'bold 11px sans-serif';
                 hudCtx.fillStyle = '#10b981';
                 hudCtx.shadowBlur = 6;
                 hudCtx.fillText('👆 FINGERTIP', canvasFx + 16, canvasFy - 10);
                 hudCtx.restore();
             } else {
-                // Guidance tooltip when finger isn't detected yet
                 hudCtx.save();
                 hudCtx.font = 'bold 13px sans-serif';
                 hudCtx.fillStyle = '#fbbf24';
                 hudCtx.shadowColor = '#fbbf24';
                 hudCtx.shadowBlur = 10;
                 hudCtx.textAlign = 'center';
-                hudCtx.fillText('👉 Raise hand with index finger pointed to trace the shape', hudCanvas.width / 2, 40);
+                hudCtx.fillText('👉 Raise hand with index finger pointed to trace the shape', rect.offX + rect.drawW / 2, rect.offY + 36);
                 hudCtx.restore();
             }
 
-            // Draw shape perimeter with visited coloring
             const pct = Math.round((visitedWaypoints.size / currentWaypoints.length) * 100);
             const badge = document.getElementById('shapeProgressBadge');
             badge.style.display = 'block';
@@ -2659,10 +2916,10 @@ def get_web_client_vertical():
 
             for (let i = 0; i < currentWaypoints.length; i++) {
                 const nextIdx = (i + 1) % currentWaypoints.length;
-                const wx1 = currentWaypoints[i].x * hudCanvas.width;
-                const wy1 = currentWaypoints[i].y * hudCanvas.height;
-                const wx2 = currentWaypoints[nextIdx].x * hudCanvas.width;
-                const wy2 = currentWaypoints[nextIdx].y * hudCanvas.height;
+                const wx1 = rect.offX + currentWaypoints[i].x * rect.drawW;
+                const wy1 = rect.offY + currentWaypoints[i].y * rect.drawH;
+                const wx2 = rect.offX + currentWaypoints[nextIdx].x * rect.drawW;
+                const wy2 = rect.offY + currentWaypoints[nextIdx].y * rect.drawH;
 
                 hudCtx.beginPath();
                 hudCtx.moveTo(wx1, wy1);
@@ -2680,11 +2937,10 @@ def get_web_client_vertical():
                 hudCtx.stroke();
             }
 
-            // Draw animated traveling target dot
             targetWaypointIdx = (targetWaypointIdx + 1) % currentWaypoints.length;
             const targetPt = currentWaypoints[targetWaypointIdx];
-            const tx = targetPt.x * hudCanvas.width;
-            const ty = targetPt.y * hudCanvas.height;
+            const tx = rect.offX + targetPt.x * rect.drawW;
+            const ty = rect.offY + targetPt.y * rect.drawH;
 
             hudCtx.beginPath();
             hudCtx.arc(tx, ty, 9, 0, 2 * Math.PI);
@@ -2696,6 +2952,12 @@ def get_web_client_vertical():
             hudCtx.restore();
         }
 
+        function scheduleNextFrame(delayMs = 110) {
+            if (!isRunning) return;
+            clearTimeout(frameLoopTimer);
+            frameLoopTimer = setTimeout(captureAndSend, delayMs);
+        }
+
         function toggleVerificationSession() {
             if (isRunning) {
                 stopVerificationSession();
@@ -2705,38 +2967,54 @@ def get_web_client_vertical():
         }
 
         function startVerificationSession() {
+            if (!cameraReady || video.readyState < 2 || video.videoWidth === 0) {
+                initCamera();
+                return;
+            }
             isRunning = true;
             isGatewayPassed = false;
+            awaitingAck = false;
             lastSpokenPrompt = "";
+            activeChallengeId = "";
+            activeSpokenCode = "";
+            speechAccumulated = "";
+            lastIndexTip = null;
             visitedWaypoints.clear();
 
             const btn = document.getElementById('actionBtn');
             btn.className = 'btn btn-stop';
             btn.innerText = 'VERIFICATION IN PROGRESS (CLICK TO STOP)';
 
+            if (recognition) {
+                try { recognition.start(); } catch(e) {}
+            }
+
             const wsProtocol = window.location.protocol === "https:" ? "wss:" : "ws:";
             ws = new WebSocket(`${wsProtocol}//${window.location.host}/ws/verify?mode=${currentMode}`);
 
             ws.onopen = () => {
-                intervalId = setInterval(captureAndSend, 120);
-                if (recognition) {
-                    try { recognition.start(); } catch(e) {}
-                }
+                scheduleNextFrame(50);
             };
 
             ws.onmessage = (event) => {
+                awaitingAck = false;
                 const msg = JSON.parse(event.data);
 
-                // Handle System 1 Audit Complete
                 if (msg.status === "completed") {
                     stopVerificationSession();
                     showAuditResultModal(msg);
                     return;
                 }
 
-                // In Live Mode: If gateway cleared -> ALL TASKS STOP!
+                if (msg.challenge_id && msg.challenge_id !== activeChallengeId) {
+                    activeChallengeId = msg.challenge_id;
+                    visitedWaypoints.clear();
+                    speechAccumulated = '';
+                }
+
                 if (currentMode === 'live' && msg.is_gateway_cleared) {
                     isGatewayPassed = true;
+                    activeSpokenCode = '';
                     document.getElementById('taskBox').style.display = 'none';
                     document.getElementById('passiveShieldBanner').style.display = 'block';
                     currentWaypoints = [];
@@ -2747,7 +3025,6 @@ def get_web_client_vertical():
                     btn.innerText = 'END LIVE SHIELD';
                 }
 
-                // Setup Shape Waypoints if active
                 if (msg.waypoints && msg.waypoints.length && !isGatewayPassed) {
                     if (currentWaypoints.length !== msg.waypoints.length) {
                         visitedWaypoints.clear();
@@ -2759,17 +3036,18 @@ def get_web_client_vertical():
                     document.getElementById('shapeProgressBadge').style.display = 'none';
                 }
 
-                // Setup Spoken Code (7-8 characters)
                 if (msg.spoken_code && !isGatewayPassed) {
+                    const enteringSpoken = (activeSpokenCode !== msg.spoken_code);
                     activeSpokenCode = msg.spoken_code;
                     document.getElementById('codeBadgesBox').style.display = 'block';
                     const row = document.getElementById('codeTilesRow');
                     row.innerHTML = activeSpokenCode.split('').map(c => `<div class="code-tile">${c}</div>`).join('');
+                    if (enteringSpoken && recognition) restartMicRecognition();
                 } else {
+                    activeSpokenCode = '';
                     document.getElementById('codeBadgesBox').style.display = 'none';
                 }
 
-                // Update Task Instructions & Dynamic Timeouts
                 if (msg.challenge && !isGatewayPassed) {
                     document.getElementById('taskInstruction').innerText = msg.challenge;
                     document.getElementById('stageBadge').innerText = msg.progress || 'STAGE IN PROGRESS';
@@ -2781,12 +3059,12 @@ def get_web_client_vertical():
                     }
                 }
 
-                // Extract index fingertip landmark
                 if (msg.telemetry && msg.telemetry.index_tip) {
                     lastIndexTip = msg.telemetry.index_tip;
+                } else if (msg.telemetry) {
+                    lastIndexTip = null;
                 }
 
-                // Live Status Pill on Camera
                 if (msg.live_health) {
                     const h = msg.live_health;
                     const dot = document.getElementById('pillDot');
@@ -2807,11 +3085,9 @@ def get_web_client_vertical():
                     }
                 }
 
-                // Telemetry Updates
                 if (msg.telemetry) {
                     const t = msg.telemetry;
 
-                    // Numeric Left Updates
                     if (t.heart_rate_bpm > 0) {
                         document.getElementById('valPulse').innerText = `${Math.round(t.heart_rate_bpm)} BPM`;
                         document.getElementById('txtPulse').innerText = `${Math.round(t.heart_rate_bpm)} BPM`;
@@ -2853,6 +3129,7 @@ def get_web_client_vertical():
                 }
 
                 updateAndRenderShapeOverlay();
+                if (isRunning) scheduleNextFrame(90);
             };
 
             ws.onclose = () => {
@@ -2862,7 +3139,9 @@ def get_web_client_vertical():
 
         function stopVerificationSession() {
             isRunning = false;
-            clearInterval(intervalId);
+            awaitingAck = false;
+            activeSpokenCode = '';
+            clearTimeout(frameLoopTimer);
             if ('speechSynthesis' in window) window.speechSynthesis.cancel();
             if (recognition) {
                 try { recognition.stop(); } catch(e) {}
@@ -2879,23 +3158,37 @@ def get_web_client_vertical():
             resetUiDisplay();
         }
 
-        // Send REAL calculated path_conformance
+        // Send REAL calculated path_conformance with ACK pacing
         function captureAndSend() {
-            if (ws && ws.readyState === WebSocket.OPEN) {
-                if (video.videoWidth > 0 && (canvas.width === 0 || canvas.height === 0)) {
-                    syncCameraLayout();
-                }
-                ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-                const base64Img = canvas.toDataURL('image/jpeg', 0.65);
-
-                const realConformance = currentWaypoints.length > 0 ? 
-                    (visitedWaypoints.size / currentWaypoints.length) : 0.0;
-
-                ws.send(JSON.stringify({
-                    image: base64Img,
-                    path_conformance: realConformance
-                }));
+            if (!isRunning || !ws || ws.readyState !== WebSocket.OPEN) return;
+            const now = Date.now();
+            if (awaitingAck && (now - lastFrameSentAt) < 2500) {
+                scheduleNextFrame(100);
+                return;
             }
+            if (video.readyState < 2 || video.videoWidth === 0 || video.videoHeight === 0) {
+                scheduleNextFrame(150);
+                return;
+            }
+            const targetW = 480;
+            const targetH = Math.max(240, Math.round((video.videoHeight / video.videoWidth) * targetW));
+            if (canvas.width !== targetW || canvas.height !== targetH) {
+                canvas.width = targetW;
+                canvas.height = targetH;
+            }
+            ctx.drawImage(video, 0, 0, targetW, targetH);
+            const base64Img = canvas.toDataURL('image/jpeg', 0.58);
+
+            const realConformance = currentWaypoints.length > 0 ? 
+                (visitedWaypoints.size / currentWaypoints.length) : 0.0;
+
+            awaitingAck = true;
+            lastFrameSentAt = now;
+            ws.send(JSON.stringify({
+                image: base64Img,
+                path_conformance: realConformance
+            }));
+            scheduleNextFrame(2500);
         }
 
         function showAuditResultModal(data) {

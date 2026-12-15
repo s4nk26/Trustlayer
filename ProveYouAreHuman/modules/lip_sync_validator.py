@@ -41,12 +41,19 @@ class LipSyncValidator:
     UPPER_LIP_INNER = 0
     LOWER_LIP_INNER = 17
 
-    # Spoken number dictionary for normalization
+    # Spoken number & Web Speech API letter-homophone dictionary for normalization
     WORD_TO_DIGIT = {
-        "zero": "0", "one": "1", "two": "2", "three": "3", "four": "4",
-        "five": "5", "six": "6", "seven": "7", "eight": "8", "nine": "9",
-        "oh": "0", "to": "2", "too": "2", "for": "4", "tree": "3",
-        "ate": "8", "niner": "9"
+        "zero": "0", "one": "1", "won": "1", "two": "2", "to": "2", "too": "2",
+        "three": "3", "tree": "3", "four": "4", "for": "4", "five": "5",
+        "six": "6", "seven": "7", "eight": "8", "ate": "8", "nine": "9", "niner": "9",
+        "oh": "0",
+        # Spoken English letter homophones commonly emitted by Chrome SpeechRecognition
+        "ay": "A", "bee": "B", "be": "B", "see": "C", "sea": "C", "dee": "D",
+        "ee": "E", "ef": "F", "gee": "G", "aitch": "H", "eye": "I", "jay": "J",
+        "kay": "K", "okay": "K", "el": "L", "em": "M", "en": "N", "pea": "P",
+        "pee": "P", "cue": "Q", "queue": "Q", "are": "R", "ess": "S",
+        "tea": "T", "tee": "T", "you": "U", "vee": "V", "ex": "X",
+        "why": "Y", "zee": "Z", "zed": "Z"
     }
 
     def __init__(self, buffer_size: int = 90, fps: float = 30.0):
@@ -105,7 +112,8 @@ class LipSyncValidator:
         if not text:
             return ""
 
-        words = text.lower().replace("-", " ").replace(".", " ").split()
+        cleaned_text = text.lower().replace("double u", " w ").replace("double you", " w ")
+        words = cleaned_text.replace("-", " ").replace(".", " ").split()
         normalized_tokens = []
 
         for w in words:

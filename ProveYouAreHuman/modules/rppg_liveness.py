@@ -188,14 +188,14 @@ class rPPGLivenessDetector:
             self.r_buffer.pop(0)
             self.timestamps.pop(0)
 
-        # Estimate effective FPS from actual timestamps
+        # Estimate effective FPS from actual timestamps (clamped safely for web variable FPS)
         if len(self.timestamps) >= 10:
             total_time = self.timestamps[-1] - self.timestamps[0]
             if total_time > 0:
-                self.fps = (len(self.timestamps) - 1) / total_time
+                self.fps = max(2.0, min(60.0, (len(self.timestamps) - 1) / total_time))
 
-        # If enough frames are buffered (~2.0 seconds minimum)
-        if len(self.r_buffer) >= 60:
+        # If enough frames are buffered (~30 frames for responsive web & desktop pulse estimation)
+        if len(self.r_buffer) >= 30:
             r_arr = np.array(self.r_buffer, dtype=np.float32)
             g_arr = np.array(self.g_buffer, dtype=np.float32)
             b_arr = np.array(self.b_buffer, dtype=np.float32)
